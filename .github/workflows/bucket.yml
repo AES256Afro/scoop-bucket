@@ -1,0 +1,88 @@
+name: Bucket
+
+# push: install every manifest to check it works.
+# schedule / workflow_dispatch: move manifests to new releases with Scoop's
+# checkver, install the changed ones, and commit. Start it at once with
+#   gh workflow run bucket.yml -R AES256Afro/scoop-bucket
+on:
+  push:
+    branches: [main]
+    paths: ['bucket/**', '.github/workflows/bucket.yml']
+  schedule:
+    - cron: '43 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bucket
+
+jobs:
+  bucket:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          # Runners run as administrator, which the installer refuses without -RunAsAdmin.
+          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          "$env:USERPROFILE\scoop\shims" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Update manifests to the latest releases
+        if: github.event_name != 'push'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scoop config gh_token $env:GITHUB_TOKEN
+          & "$env:USERPROFILE\scoop\apps\scoop\current\bin\checkver.ps1" -App * -Dir "$env:GITHUB_WORKSPACE\bucket" -Update
+
+      - name: Pick manifests to test
+        id: pick
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'push') {
+            $files = Get-ChildItem bucket\*.json | ForEach-Object { "bucket/$($_.Name)" }
+          } else {
+            $files = git diff --name-only -- bucket
+          }
+          "files=$($files -join ' ')" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          if ($files) { "Testing: $files" } else { 'No manifest changed.' }
+
+      - name: Install and start each manifest
+        if: steps.pick.outputs.files != ''
+        shell: pwsh
+        run: |
+          foreach ($f in '${{ steps.pick.outputs.files }}'.Split(' ')) {
+            $app = [IO.Path]::GetFileNameWithoutExtension($f)
+            $m = Get-Content $f -Raw | ConvertFrom-Json
+            scoop install ".\$f"
+            if ($LASTEXITCODE) { throw "scoop install $f failed" }
+            $dir = "$env:USERPROFILE\scoop\apps\$app\current"
+            foreach ($s in $m.shortcuts) {
+              if (-not (Test-Path "$dir\$($s[0])")) { throw "${app}: $($s[0]) missing" }
+              $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Scoop Apps\$($s[1]).lnk"
+              if (-not (Test-Path $lnk)) { throw "${app}: shortcut $($s[1]) missing" }
+              $p = Start-Process "$dir\$($s[0])" -PassThru
+              Start-Sleep 20
+              if ($p.HasExited) { throw "${app}: $($s[0]) exited with code $($p.ExitCode)" }
+              Stop-Process -Id $p.Id -Force
+              "$app $($m.version): installed, shortcut present, still running after 20 s"
+            }
+            scoop uninstall $app
+          }
+
+      - name: Commit
+        if: github.event_name != 'push' && steps.pick.outputs.files != ''
+        shell: pwsh
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          $msg = (git diff --name-only -- bucket | ForEach-Object {
+            $j = Get-Content $_ -Raw | ConvertFrom-Json
+            "$([IO.Path]::GetFileNameWithoutExtension($_)) $($j.version)" }) -join ', '
+          git commit -am "Update $msg"
+          git push
